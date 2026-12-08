@@ -5,7 +5,7 @@ import json
 import hashlib
 import logging
 import os
-import calendar
+import subprocess
 from datetime import datetime, timedelta
 from urllib.parse import urlparse, unquote, quote_plus
 
@@ -40,20 +40,12 @@ SHEET_NAME       = "Sheet1"
 DELAY_S          = 2.0
 FETCH_CHAR_LIMIT = 120_000
 
-MAX_PAGES       = 0   # 0 = unlimited
+MAX_PAGES = 0   # 0 = unlimited
 MAX_EMPTY_PAGES = 5
-JOB_LIMIT       = 0   # 0 = no cap
+JOB_LIMIT = 0   # 0 = no cap
 
 OUTPUT_FILE        = "jobs_output.xlsx"
 PROCESSED_IDS_FILE = "processed_jobs.csv"
-
-# ── Deadline formatting for Google JobPosting ───────────────────────────────
-# True  -> full ISO 8601 datetime for Google JobPosting.validThrough
-#          (e.g. 2026-10-05T23:59:59+00:00)
-# False -> plain YYYY-MM-DD (Google also accepts this; flip to False if WP Job
-#          Manager's admin datepicker wipes _job_expires with a full datetime)
-DEADLINE_ISO_DATETIME  = True
-DEADLINE_FALLBACK_MONTHS = 3   # if no deadline found, formulate one this far ahead
 
 # ── WordPress (secrets via environment variables — see header docstring) ────
 WP_URL      = os.environ.get("WP_BASE_URL", "")
@@ -672,65 +664,100 @@ def paraphrase_tagline(text: str) -> str:
         return clean
 
 # =============================================================================
-#  DUPLICATE TRACKER
+#  DUPLICATE TRACKER  (now also stores the FULL job details)
 # =============================================================================
 
-TRACKER_COLS = [
-    "Job ID", "Job URL", "Job Title", "Company Name",
-    "Status", "Timestamp", "WP ID",
+# Bookkeeping columns
+_TRACKER_META = ["Job ID", "Status", "Timestamp", "WP ID", "Job Site URL"]
+
+# The 22 standard job columns -> job-dict keys (same order as the Excel/Sheet)
+TRACKER_JOB_FIELDS = [
+    ("Job Title", "jobTitle"), ("Job Type", "jobType"),
+    ("Job Qualifications", "jobQualifications"), ("Job Experience", "jobExperience"),
+    ("Job Location", "jobLocation"), ("Job Field", "jobField"),
+    ("Date Posted", "datePosted"), ("Deadline", "deadline"),
+    ("Job Description", "jobDescription"), ("Application", "application"),
+    ("Company URL", "companyUrl"), ("Company Name", "companyName"),
+    ("Company Logo", "companyLogo"), ("Company Industry", "companyIndustry"),
+    ("Company Founded", "companyFounded"), ("Company Type", "companyType"),
+    ("Company Website", "companyWebsite"), ("Company Address", "companyAddress"),
+    ("Company Details", "companyDetails"), ("Job URL", "jobUrl"),
+    ("Estimated Deadline", "estimatedDeadline"), ("Salary Range", "salaryRange"),
+]
+_TRACKER_URL_COLS = {"Application", "Company URL", "Company Logo",
+                     "Company Website", "Job URL"}
+
+# Extra audit columns (original, un-paraphrased text etc.)
+_TRACKER_EXTRA = [
+    ("Original Title", "originalTitle"),
+    ("Original Description", "originalDesc"),
+    ("Apply Method", "_apply_method"),
+    ("Language", "_lang"),
 ]
 
+TRACKER_COLUMNS = (
+    _TRACKER_META
+    + [c for c, _ in TRACKER_JOB_FIELDS]
+    + [c for c, _ in _TRACKER_EXTRA]
+    + ["Short Description"]
+)
+
+def _job_to_tracker_fields(job: dict) -> dict:
+    """Map a scraped job dict to tracker columns. Descriptions are NOT truncated."""
+    out = {}
+    for col, key in TRACKER_JOB_FIELDS + _TRACKER_EXTRA:
+        val = job.get(key, "")
+        out[col] = sanitize_text(val, is_url=(col in _TRACKER_URL_COLS))
+    out["Short Description"] = make_short_description(job.get("jobDescription", ""))
+    if not out.get("Date Posted"):
+        out["Date Posted"] = datetime.now().strftime("%Y-%m-%d")
+    return out
+
+def _read_tracker() -> pd.DataFrame:
+    """Read tracker as strings so mixed/new columns never cause dtype errors."""
+    df = pd.read_csv(PROCESSED_IDS_FILE, dtype=str, keep_default_na=False)
+    for col in TRACKER_COLUMNS:
+        if col not in df.columns:
+            df[col] = ""
+    # Migrate legacy columns from the old tracker layout
+    if "Location" in df.columns:
+        empty = df["Job Location"] == ""
+        df.loc[empty, "Job Location"] = df.loc[empty, "Location"]
+        df = df.drop(columns=["Location"])
+    return df[TRACKER_COLUMNS + [c for c in df.columns if c not in TRACKER_COLUMNS]]
+
 def _init_tracker():
+    """Create the tracker, or migrate an old one by adding the new columns."""
     if not os.path.exists(PROCESSED_IDS_FILE):
-        try:
-            pd.DataFrame(columns=TRACKER_COLS).to_csv(PROCESSED_IDS_FILE, index=False)
-        except Exception as e:
-            log.error(f"Could not create tracker CSV: {e}")
+        pd.DataFrame(columns=TRACKER_COLUMNS).to_csv(PROCESSED_IDS_FILE, index=False)
+    else:
+        _read_tracker().to_csv(PROCESSED_IDS_FILE, index=False)
 
 def load_processed_ids() -> tuple:
     _init_tracker()
-    try:
-        # dtype=str + keep_default_na=False stops pandas turning blank cells into
-        # NaN floats (a common cause of the tracker "not forming" cleanly).
-        df = pd.read_csv(PROCESSED_IDS_FILE, dtype=str, keep_default_na=False)
-    except Exception as e:
-        log.warning(f"Tracker read failed, starting empty: {e}")
-        return set(), set()
-    ids  = set(df["Job ID"].astype(str))  if "Job ID"  in df.columns else set()
-    urls = set(df["Job URL"].astype(str)) if "Job URL" in df.columns else set()
-    ids.discard(""); urls.discard("")
-    return ids, urls
+    df = _read_tracker()
+    return (
+        set(df["Job ID"].astype(str)),
+        set(df["Job URL"].astype(str)),
+    )
 
 def _upsert_row(job_id: str, updates: dict):
     _init_tracker()
-    try:
-        df = pd.read_csv(PROCESSED_IDS_FILE, dtype=str, keep_default_na=False)
-    except Exception:
-        df = pd.DataFrame(columns=TRACKER_COLS)
-
-    # Guarantee all expected columns exist
-    for col in TRACKER_COLS:
-        if col not in df.columns:
-            df[col] = ""
-
-    mask = (df["Job ID"].astype(str) == str(job_id)) if len(df) else pd.Series([], dtype=bool)
-    if len(df) and mask.any():
+    df   = _read_tracker()
+    mask = df["Job ID"].astype(str) == str(job_id)
+    if mask.any():
         for col, val in updates.items():
-            if col not in df.columns:
-                df[col] = ""
-            # Columns are string-dtype (dtype=str on read); coerce so ints like
-            # a WP post ID don't raise a dtype TypeError on assignment.
-            df.loc[mask, col] = "" if val is None else str(val)
+            if col in df.columns:
+                df.loc[mask, col] = "" if val is None else str(val)
         df.loc[mask, "Timestamp"] = datetime.now().isoformat()
     else:
-        row = {"Job ID": str(job_id), "Timestamp": datetime.now().isoformat()}
-        row.update({k: ("" if v is None else str(v)) for k, v in updates.items()})
+        row = {c: "" for c in df.columns}
+        row["Job ID"] = job_id
+        row["Timestamp"] = datetime.now().isoformat()
+        row.update({k: ("" if v is None else str(v)) for k, v in updates.items() if k in row})
         df = pd.concat([df, pd.DataFrame([row])], ignore_index=True)
-
-    try:
-        df.to_csv(PROCESSED_IDS_FILE, index=False)
-    except Exception as e:
-        log.error(f"Failed to write tracker CSV: {e}")
+    # pandas quotes fields containing newlines/commas automatically
+    df.to_csv(PROCESSED_IDS_FILE, index=False, encoding="utf-8")
 
 def make_job_id(job_url: str, title: str = "", company: str = "", idx: int = 0) -> str:
     if job_url:
@@ -745,11 +772,77 @@ def mark_scraped(job_id, job_url, title, company):
 def mark_paraphrased(job_id):
     _upsert_row(job_id, {"Status": "paraphrased"})
 
-def mark_posted(job_id, wp_id, wp_url):
-    _upsert_row(job_id, {"Status": "posted", "WP ID": wp_id})
+SHORT_DESC_LEN = 220
 
-def mark_failed(job_id, reason):
-    _upsert_row(job_id, {"Status": f"failed|{reason}"})
+def make_short_description(text: str, limit: int = SHORT_DESC_LEN) -> str:
+    """~220-char plain-text summary, cut on a word boundary."""
+    text = sanitize_text(text or "")
+    text = re.sub(r"https?://\S+", "", text)
+    text = re.sub(r"[\u2022\*\-]{1,2}\s+", "", text)      # bullets
+    text = re.sub(r"\s+", " ", text).strip()
+    if len(text) <= limit:
+        return text
+    cut = text[:limit - 1]
+    if " " in cut:
+        cut = cut.rsplit(" ", 1)[0]
+    return cut.rstrip(" ,;:.-") + "\u2026"
+
+def _pretty_job_type(raw: str) -> str:
+    t = JOB_TYPE_MAPPING.get((raw or "").lower().strip(), (raw or "").strip().lower())
+    return t.replace("-", " ").title() if t else ""
+
+def mark_posted(job_id, wp_id, wp_url, job: dict | None = None):
+    # Always store a usable WordPress URL (fallback to ?p=ID)
+    if not wp_url and wp_id and WP_BASE:
+        wp_url = f"{WP_BASE.replace('/wp-json/wp/v2', '')}/?p={wp_id}"
+    updates = {
+        "Status": "posted",
+        "WP ID": wp_id,
+        "Job Site URL": wp_url or "",
+    }
+    if job:
+        updates.update(_job_to_tracker_fields(job))      # full details
+        updates["Job Type"] = _pretty_job_type(job.get("jobType", ""))
+    _upsert_row(job_id, updates)
+
+def mark_failed(job_id, reason, job: dict | None = None):
+    updates = {"Status": f"failed|{reason}"}
+    if job:
+        updates.update(_job_to_tracker_fields(job))      # keep details of failed jobs too
+    _upsert_row(job_id, updates)
+
+# ── Immediate tracker sync to the repo (GitHub Actions only) ────────────────
+# Without this, the CSV only reaches the repo after the whole run finishes.
+# With it, the CSV is committed + pushed right after every posted job.
+GIT_PUSH_TRACKER = os.environ.get("GITHUB_ACTIONS", "").lower() == "true"
+
+def _git(*args, timeout: int = 60):
+    return subprocess.run(["git", *args], capture_output=True, text=True, timeout=timeout)
+
+def push_tracker_now(message: str):
+    """Commit and push the tracker CSV immediately. Never raises."""
+    if not GIT_PUSH_TRACKER:
+        return
+    try:
+        _git("config", "user.name",  "github-actions[bot]")
+        _git("config", "user.email", "github-actions[bot]@users.noreply.github.com")
+        _git("add", PROCESSED_IDS_FILE)
+        if os.path.exists(JOBS_CSV_FILE):
+            _git("add", JOBS_CSV_FILE)
+        if _git("diff", "--cached", "--quiet").returncode == 0:
+            return  # nothing changed
+        _git("commit", "-m", f"{message} [skip ci]")
+        for attempt in range(4):
+            # Rebase first so pushes from other workflows (e.g. Algeria) don't reject ours
+            _git("pull", "--rebase", "--autostash")
+            push = _git("push")
+            if push.returncode == 0:
+                log.info(f"📌 Tracker pushed: {message}")
+                return
+            log.warning(f"Tracker push attempt {attempt+1} failed: {push.stderr.strip()[:200]}")
+            time.sleep(2 + attempt * 2)
+    except Exception as e:
+        log.warning(f"push_tracker_now error: {e}")
 
 # =============================================================================
 #  HELPERS
@@ -883,52 +976,6 @@ def fetch_page(url: str, follow_redirects: bool = True, retries: int = 3) -> str
 #  DATE HELPERS
 # =============================================================================
 
-def _add_months(dt: datetime, n: int) -> datetime:
-    """
-    Add n months (n may be negative), clamping the day to the target month's
-    last valid day. Fixes ValueError crashes when e.g. Jan-31 + 1 month would
-    otherwise produce an invalid Feb-31 (which previously killed scrapes
-    mid-run, before mark_scraped() could persist the job to the tracker CSV).
-    """
-    idx   = dt.month - 1 + n
-    year  = dt.year + idx // 12
-    month = idx % 12 + 1
-    day   = min(dt.day, calendar.monthrange(year, month)[1])
-    return dt.replace(year=year, month=month, day=day)
-
-def format_google_date(date_str: str) -> str:
-    """
-    Normalise any date string to a Google-acceptable ISO 8601 value for
-    JobPosting.validThrough. Returns "" if it can't be parsed.
-      DEADLINE_ISO_DATETIME=True  -> 2026-10-05T23:59:59+00:00
-      DEADLINE_ISO_DATETIME=False -> 2026-10-05
-    """
-    if not date_str:
-        return ""
-    s = str(date_str).strip()
-    d = try_parse_date(s)
-    if not d:
-        try:
-            d = datetime.strptime(s[:10], "%Y-%m-%d")
-        except Exception:
-            return ""
-    if DEADLINE_ISO_DATETIME:
-        return d.strftime("%Y-%m-%dT23:59:59+00:00")
-    return d.strftime("%Y-%m-%d")
-
-def ensure_google_deadline(deadline: str, fallback_months: int = DEADLINE_FALLBACK_MONTHS) -> str:
-    """
-    Guaranteed non-empty, Google-formatted deadline. If the supplied deadline
-    is missing or unparseable, formulate one `fallback_months` ahead of today
-    (default 3 months).
-    """
-    formatted = format_google_date(deadline)
-    if formatted:
-        return formatted
-    return format_google_date(
-        _add_months(datetime.now(), fallback_months).strftime("%Y-%m-%d")
-    )
-
 def normalise_date_text(text: str) -> str:
     if not text: return ""
     fr_map = {"heure":"hour","heures":"hours","jour":"day","jours":"days",
@@ -954,7 +1001,9 @@ def resolve_posted_date(raw: str) -> str:
         if "hour"  in unit: base -= timedelta(hours=n)
         elif "day" in unit: base -= timedelta(days=n)
         elif "week"in unit: base -= timedelta(weeks=n)
-        elif "month"in unit: base = _add_months(base, -n)
+        elif "month"in unit:
+            mo = base.month - n; yr = base.year + mo // 12; mo = mo % 12 or 12
+            base = base.replace(year=yr, month=mo)
         elif "year"in unit: base = base.replace(year=base.year - n)
         return base.strftime("%Y-%m-%d")
     if re.search(r"just\s*now|today", text, re.I): return datetime.now().strftime("%Y-%m-%d")
@@ -1004,9 +1053,11 @@ def estimate_deadline_from_posted(posted_text: str) -> str:
         if "hour" in unit:  base -= timedelta(hours=n)
         elif "day"in unit:  base -= timedelta(days=n)
         elif "week"in unit: base -= timedelta(weeks=n)
-        elif "month"in unit: base = _add_months(base, -n)
-    # deadline estimated as 3 months out from the (back-calculated) posted date
-    return _add_months(base, 3).strftime("%Y-%m-%d")
+        elif "month"in unit:
+            mo = base.month - n; yr = base.year + mo // 12; mo = mo % 12 or 12
+            base = base.replace(year=yr, month=mo)
+    mo = base.month + 3; yr = base.year + (mo - 1) // 12; mo = (mo - 1) % 12 + 1
+    return base.replace(year=yr, month=mo).strftime("%Y-%m-%d")
 
 # =============================================================================
 #  TEXT CLEANERS
@@ -1614,7 +1665,7 @@ def crawl_company_website_deep(website_url: str, job_title: str) -> dict:
                     r"(?:street|st\b|avenue|ave\b|road|rd\b|boulevard|blvd|"
                     r"lane|ln\b|drive|dr\b|way\b|close|court|building|floor|"
                     r"suite|tower|plaza|district|zone|p\.?\s*o\.?\s*box|"
-                    r"yemen",
+                    r"yemen)",
                     full_text, re.I)
                 if addr_m:
                     result["address"] = addr_m.group(0).strip()[:250]
@@ -1965,7 +2016,7 @@ def scrape_about_contact_footer(website_url: str) -> dict:
                     r"(?:street|st\b|avenue|ave\b|road|rd\b|boulevard|blvd|"
                     r"lane|ln\b|drive|dr\b|way\b|close|court|building|floor|"
                     r"suite|tower|plaza|district|zone|p\.?\s*o\.?\s*box|"
-                    r"yemen",
+                    r"yemen)",
                     full_text, re.I)
                 if addr_m:
                     result["address"] = addr_m.group(0).strip()[:250]
@@ -2627,16 +2678,6 @@ def scrape_job_details(job_url: str, processed_ids: set, processed_urls: set) ->
                      ".job-details-jobs-unified-top-card__job-title", "h1")
     if not title: return None
 
-    # ── Persist the job ID to the tracker IMMEDIATELY ────────────────────────
-    # This guarantees the job is recorded even if the long enrichment /
-    # paraphrase / posting steps below crash — so it can never be re-scraped
-    # on the next run. (This early write is a primary fix for the tracker CSV
-    # "not forming": previously a crash mid-scrape meant mark_scraped() never
-    # ran, and the CSV stayed empty.)
-    mark_scraped(job_id, job_url, title, "")
-    processed_ids.add(job_id)
-    processed_urls.add(job_url)
-
     company_name_fallback = sel_text(
         ".topcard__org-name-link",
         ".job-details-jobs-unified-top-card__company-name",
@@ -2682,12 +2723,6 @@ def scrape_job_details(job_url: str, processed_ids: set, processed_urls: set) ->
     real_deadline      = parse_deadline(soup)
     estimated_deadline = estimate_deadline_from_posted(posted_date) if not real_deadline else ""
     effective_deadline = real_deadline or estimated_deadline
-    # Guarantee a non-empty deadline — at least DEADLINE_FALLBACK_MONTHS ahead.
-    if not effective_deadline:
-        effective_deadline = _add_months(datetime.now(), DEADLINE_FALLBACK_MONTHS).strftime("%Y-%m-%d")
-    if not estimated_deadline:
-        # keep the "estimated" column populated too as a safety net
-        estimated_deadline = _add_months(datetime.now(), DEADLINE_FALLBACK_MONTHS).strftime("%Y-%m-%d")
 
     # ── LAYER 1: job-page extraction ─────────────────────────────────────────
     job_page_co = extract_company_from_job_page(html, soup)
@@ -2817,22 +2852,15 @@ def scrape_job_details(job_url: str, processed_ids: set, processed_urls: set) ->
     merged_website = blank_if_linkedin(merged_website)
     # Company URL (LinkedIn company page) is intentionally NOT blanked
 
-    # ── APPLICATION FALLBACK: if nothing was found, use the source job URL ──
-    # so every listing has a working Apply destination. (LinkedIn job URL is
-    # allowed here — it's the canonical apply-through-LinkedIn link.)
-    if not apply_link:
-        apply_link = job_url
-        apply_data["method"] = (apply_data.get("method") or "") + "+job_url_fallback"
-        log.info(f"apply link empty — falling back to job URL: {job_url}")
-
     qualifications = extract_qualification(description)
     experience     = extract_experience(description)
 
     # ─────────────────────────────────────────────────────────────────────────
     #  ▶▶ PARAPHRASE
     # ─────────────────────────────────────────────────────────────────────────
-    # Update the tracker row now that we know the company name.
     mark_scraped(job_id, job_url, title, merged_name)
+    processed_ids.add(job_id)
+    processed_urls.add(job_url)
 
     paraphrased_title = title
     paraphrased_desc  = description
@@ -2869,7 +2897,7 @@ def scrape_job_details(job_url: str, processed_ids: set, processed_urls: set) ->
         "jobField":          job_field,
         "datePosted":        posted_date,
         "deadline":          effective_deadline,
-        "application":       apply_link,          # LinkedIn URLs blanked EXCEPT the job-URL fallback
+        "application":       apply_link,          # LinkedIn URLs already blanked
         "companyUrl":        company_url_out,      # LinkedIn company page URL — KEPT
         "companyName":       merged_name,
         "companyLogo":       clean_logo_url(merged_logo),
@@ -2949,14 +2977,7 @@ def post_job_to_wordpress(job: dict) -> tuple:
     company     = sanitize_text(job.get("companyName", ""))
     application = sanitize_text(job.get("application", ""), is_url=True)
     company_url = sanitize_text(job.get("companyUrl", ""), is_url=True)
-
-    # ── DEADLINE: normalise to a Google-acceptable ISO date, never empty ────
-    raw_deadline    = sanitize_text(job.get("deadline", "")) or sanitize_text(job.get("estimatedDeadline", ""))
-    google_deadline = ensure_google_deadline(raw_deadline, DEADLINE_FALLBACK_MONTHS)   # always set
-    # _job_expires can be the short date (safer for WP Job Manager datepicker
-    # if DEADLINE_ISO_DATETIME=False); _job_valid_through carries the ISO form.
-    deadline = google_deadline if DEADLINE_ISO_DATETIME else google_deadline[:10]
-
+    deadline    = sanitize_text(job.get("deadline", "")) or sanitize_text(job.get("estimatedDeadline", ""))
     co_website  = sanitize_text(job.get("companyWebsite", ""), is_url=True)
     qualif      = sanitize_text(job.get("jobQualifications", ""))
     experience  = sanitize_text(job.get("jobExperience", ""))
@@ -2968,20 +2989,15 @@ def post_job_to_wordpress(job: dict) -> tuple:
     salary      = sanitize_text(job.get("salaryRange", ""))
     about       = sanitize_text(job.get("companyDetails", ""))
 
-    # Extra safety check before posting (website only — companyUrl is
-    # intentionally allowed to be a LinkedIn URL, and the job-URL apply
-    # fallback is also allowed to be a LinkedIn URL).
+    # Extra safety check before posting (application + website only —
+    # companyUrl is intentionally allowed to be a LinkedIn URL)
+    application = blank_if_linkedin(application)
     co_website  = blank_if_linkedin(co_website)
 
     is_email = bool(re.match(r"^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$", application))
     is_url_v = bool(re.match(r"^https?://[^\s]+$", application))
     if not (is_email or is_url_v):
         application = ""
-
-    # If, after validation, the apply field is still empty, fall back to the
-    # source job URL so the listing always has a working Apply destination.
-    if not application:
-        application = sanitize_text(job.get("jobUrl", ""), is_url=True)
 
     # Upload logo
     attachment_id = None
@@ -3021,8 +3037,7 @@ def post_job_to_wordpress(job: dict) -> tuple:
             "_job_description":    description,
             "_application":        application,
             "_company_url":        company_url,
-            "_job_expires":        deadline,          # short or ISO per flag
-            "_job_valid_through":  google_deadline,   # always full Google ISO value
+            "_job_expires":        deadline,
             "_company_name":       company,
             "_company_website":    co_website,
             "_company_logo":       str(attachment_id) if attachment_id else "",
@@ -3113,11 +3128,7 @@ def _build_guest_api_url(keyword: str, start: int) -> str:
     kw = quote_plus(keyword)
     return (
         "https://www.linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search"
-        "?location=Yemen"
-        ""  # geoId blanked; text-location fallback                      # Jordan (country) — verified
-        "&f_TPR=r604800"                        # Jobs posted in last week
-        f"&keywords={kw}"
-        f"&start={start}"
+        f"?location=Yemen&f_TPR=r604800&keywords={kw}&start={start}"
     )
 
 def _collect_job_urls_from_cards(html: str, seen: set) -> list:
@@ -3233,7 +3244,6 @@ def _save_excel(jobs: list):
             job["salaryRange"],
         ])
     wb.save(OUTPUT_FILE)
-    export_jobs_csv(jobs)
     log.info(f"Saved {len(jobs)} rows → {OUTPUT_FILE}")
 
 # =============================================================================
@@ -3246,21 +3256,18 @@ def craw():
 
     print()
     print(C_HEADER("=" * 72))
-    print(C_HEADER("  LINKEDIN JOB SCRAPER v7 + MISTRAL PARAPHRASE"))
+    print(C_HEADER("  LINKEDIN JOB SCRAPER v7 + MISTRAL PARAPHRASE — YEMEN"))
     print(C_HEADER("=" * 72))
     print(f"  Keywords      : {len(SEARCH_KEYWORDS)}")
     print(f"  Max pages     : {'unlimited' if not MAX_PAGES else MAX_PAGES} per keyword")
     print(f"  Job cap       : {'none' if not JOB_LIMIT else JOB_LIMIT}")
     print(f"  Paraphrase    : {'✅ enabled' if ENABLE_PARAPHRASE else '❌ disabled'} (skipped for Arabic descriptions)")
-    print(f"  Apply/Website : ❌ LinkedIn URLs BLOCKED (blanked) — except job-URL apply fallback")
-    print(f"  Apply fallback: ✅ uses source Job URL when no email/URL found")
+    print(f"  Apply/Website : ❌ LinkedIn URLs BLOCKED (blanked)")
     print(f"  Company URL   : ✅ LinkedIn company page URL KEPT")
-    print(f"  Deadline      : Google ISO format, min {DEADLINE_FALLBACK_MONTHS} months if missing "
-          f"({'datetime' if DEADLINE_ISO_DATETIME else 'date-only'})")
     print(f"  Logo priority : company-website logo > LinkedIn logo")
     print(f"  Company name  : LinkedIn page > job page > job-card > URL slug > website domain")
     print(f"  Email cleanup : known-TLD truncation (fixes '.comtak' style junk)")
-    print(f"  Tracker       : {PROCESSED_IDS_FILE} (IDs persisted immediately on scrape)")
+    print(f"  Tracker file  : {PROCESSED_IDS_FILE} (full job details + descriptions)")
     print(f"  NLP available : {'✅' if _NLP_AVAILABLE else '⚠️  no sentence-transformers / language-tool'}")
     print(f"  Started       : {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
     print(C_HEADER("=" * 72))
@@ -3309,11 +3316,14 @@ def craw():
                     print(C_BLUE(f"\n  📤 Posting to WordPress …"))
                     wp_id, wp_url = post_job_to_wordpress(job)
                     if wp_id:
-                        mark_posted(job["_jobId"], wp_id, wp_url or "")
+                        mark_posted(job["_jobId"], wp_id, wp_url or "", job)
                         print(C_GREEN(f"  ✅ WP ID={wp_id}  🔗 {wp_url}"))
+                        append_job_csv(job)
+                        push_tracker_now(f"Tracker: posted {job['_jobId']}")
                     else:
-                        mark_failed(job["_jobId"], "wp_post_failed")
+                        mark_failed(job["_jobId"], "wp_post_failed", job)
                         print(C_RED("  ❌ WordPress post failed"))
+                        push_tracker_now(f"Tracker: failed {job['_jobId']}")
             else:
                 print(C_RED("  ✗  No title found / skipped"))
         except Exception as e:
