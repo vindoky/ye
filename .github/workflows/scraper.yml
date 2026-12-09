@@ -46,22 +46,38 @@ jobs:
       # out fresh next run, the scraper reads it, and skips anything recorded.
       # Runs even if the scraper failed part-way, so IDs saved before a crash
       # are still persisted.
+      - name: Validate required CSV schema
+        if: always()
+        run: |
+          python - <<'PY'
+          import csv
+          from pathlib import Path
+          expected = "Job Title|Job Type|Job Qualifications|Job Experience|Job Location|Job Field|Date Posted|Deadline|Job Description|Application|Company URL|Company Name|Company Logo|Company Industry|Company Founded|Company Type|Company Website|Company Address|Company Details|Job URL|Estimated Deadline|Salary Range".split("|")
+          for filename in ("jobs.csv", "posted_jobs.csv"):
+              path = Path(filename)
+              if not path.exists():
+                  raise SystemExit(f"Missing required output: {filename}")
+              with path.open(encoding="utf-8-sig", newline="") as handle:
+                  reader = csv.reader(handle)
+                  if next(reader, None) != expected:
+                      raise SystemExit(f"Invalid CSV schema: {filename}")
+                  count = sum(1 for row in reader if any(row))
+                  print(f"{filename}: {count} data rows")
+          PY
+
       - name: Persist processed_jobs.csv
         if: always()
         run: |
-          if [ ! -f processed_jobs.csv ]; then
-            echo "No processed_jobs.csv produced -- nothing to commit."
-            exit 0
-          fi
           git config user.name  "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add -f processed_jobs.csv
-          git add posted_jobs.csv jobs.csv 2>/dev/null || true
+          for file in processed_jobs.csv posted_jobs.csv jobs.csv; do
+            if [ -f "$file" ]; then git add -f "$file"; fi
+          done
           if git diff --cached --quiet; then
             echo "Tracker unchanged -- no commit needed."
           else
             git commit -m "Update processed_jobs.csv [skip ci]"
-            git pull --rebase --autostash origin ${{ github.ref_name }} || true
+            git pull --rebase --autostash origin "${GITHUB_REF_NAME}"
             git push origin HEAD:${{ github.ref_name }}
           fi
 
